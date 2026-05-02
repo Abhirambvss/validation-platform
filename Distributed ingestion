@@ -1,0 +1,105 @@
+This is the complete, master blueprint for your SQL Server database. This schema is specifically designed to handle distributed .NET worker pods (like those in your AKS or similar containerized environment), ensuring zero deadlocks, perfect deduplication, and complete isolation of state.
+### 1. The Exact SQL Server Schema
+Run this script to generate the architecture. The constraints defined here are the actual gatekeepers of your distributed system.
+```sql
+-- ==========================================
+-- TABLE 1: Job Executions (The Master Status)
+-- ==========================================
+CREATE TABLE [dbo].[JobExecutions] (
+    [Id] UNIQUEIDENTIFIER NOT NULL DEFAULT NEWSEQUENTIALID() PRIMARY KEY,
+    [ValidationDate] DATE NOT NULL,
+    [RunAttempt] INT NOT NULL,
+    [RunType] VARCHAR(50) NOT NULL,          -- 'Full', 'ValidationOnly'
+    [IngestionStatus] VARCHAR(50) NOT NULL,  -- 'Pending', 'Started', 'Completed'
+    [ValidationStatus] VARCHAR(50) NOT NULL, -- 'Pending', 'Started', 'Completed'
+    [StartedAt] DATETIME2 NOT NULL DEFAULT GETUTCDATE(),
+    [CompletedAt] DATETIME2 NULL,
+
+    -- CONSTRAINT: Leader Election Lock. 
+    -- Guarantees only ONE pod can ever start "Run 1" for a specific date.
+    CONSTRAINT [UQ_JobExecution_Date_Attempt] UNIQUE ([ValidationDate], [RunAttempt])
+);
+
+-- ==========================================
+-- TABLE 2: Ingestion Tasks (The Staging Users Queue)
+-- ==========================================
+CREATE TABLE [dbo].[IngestionTasks] (
+    [Id] UNIQUEIDENTIFIER NOT NULL DEFAULT NEWSEQUENTIALID() PRIMARY KEY,
+    [JobExecutionId] UNIQUEIDENTIFIER NOT NULL FOREIGN KEY REFERENCES [dbo].[JobExecutions]([Id]),
+    [TargetUserEmail] NVARCHAR(255) NOT NULL,
+    [Status] VARCHAR(50) NOT NULL DEFAULT 'Pending', -- 'Pending', 'Claimed', 'Completed'
+    [ClaimedByPodId] NVARCHAR(128) NULL,             -- Tags which pod owns the work
+    [LastHeartbeatAt] DATETIME2 NULL,                -- Used by the Janitor to spot crashed pods
+    [RetryCount] INT NOT NULL DEFAULT 0,
+
+    -- CONSTRAINT: Queue Idempotency.
+    -- Prevents the orchestrator from queuing the same user twice for the same job run.
+    CONSTRAINT [UQ_IngestionTask_Job_User] UNIQUE ([JobExecutionId], [TargetUserEmail])
+);
+
+-- Index to dramatically speed up the Worker Pod's polling query
+CREATE NONCLUSTERED INDEX [IX_IngestionTasks_Polling] 
+ON [dbo].[IngestionTasks] ([JobExecutionId], [Status]);
+
+-- ==========================================
+-- TABLE 3: Staging Messages (The Pod Dump Zone)
+-- ==========================================
+CREATE TABLE [dbo].[StagingMessages] (
+    [Id] UNIQUEIDENTIFIER NOT NULL DEFAULT NEWSEQUENTIALID() PRIMARY KEY,
+    [TaskId] UNIQUEIDENTIFIER NOT NULL FOREIGN KEY REFERENCES [dbo].[IngestionTasks]([Id]),
+    [JobExecutionId] UNIQUEIDENTIFIER NOT NULL FOREIGN KEY REFERENCES [dbo].[JobExecutions]([Id]),
+    [ExchangeMessageId] NVARCHAR(1000) NOT NULL,
+    [Sender] NVARCHAR(255) NOT NULL,
+    [Recipient] NVARCHAR(MAX) NULL,
+    [Subject] NVARCHAR(MAX) NULL
+    
+    -- NO UNIQUE CONSTRAINTS HERE. 
+    -- This table must remain entirely constraint-free so SqlBulkCopy can execute in milliseconds 
+    -- without failing if two pods insert the same email simultaneously.
+);
+
+-- Index to make the MERGE/Deduplication step lightning fast
+CREATE NONCLUSTERED INDEX [IX_StagingMessages_TaskId] 
+ON [dbo].[StagingMessages] ([TaskId]);
+
+-- ==========================================
+-- TABLE 4: Main Messages (The Validated Comm Data)
+-- ==========================================
+CREATE TABLE [dbo].[MainMessages] (
+    [Id] UNIQUEIDENTIFIER NOT NULL DEFAULT NEWSEQUENTIALID() PRIMARY KEY,
+    [JobExecutionId] UNIQUEIDENTIFIER NOT NULL FOREIGN KEY REFERENCES [dbo].[JobExecutions]([Id]),
+    [ExchangeMessageId] NVARCHAR(1000) NOT NULL,
+    [Sender] NVARCHAR(255) NOT NULL,
+    [Recipient] NVARCHAR(MAX) NULL,
+    [Subject] NVARCHAR(MAX) NULL,
+
+    -- CONSTRAINT: The Ultimate Deduplicator.
+    -- Ensures an email is only saved ONCE per job, no matter how many mailboxes contained it.
+    CONSTRAINT [UQ_MainMessage_Job_ExchangeId] UNIQUE ([JobExecutionId], [ExchangeMessageId])
+);
+
+```
+### 2. The Complete Flow of the Distributed Pods
+With this schema in place, here is the exact chronological lifecycle of your distributed system across multiple replica pods.
+#### Phase 1: The Race & Generation (Midnight)
+ 1. **The Starting Gun:** At the scheduled time, the Orchestrator loop inside *every* pod wakes up.
+ 2. **The Race:** All pods try to INSERT into JobExecutions for yesterday's ValidationDate.
+ 3. **The Referee:** The UQ_JobExecution_Date_Attempt constraint kicks in. SQL Server accepts the first insert and throws a constraint violation for the rest.
+ 4. **The Queueing:** The winning pod (the Leader) fetches the 50,000 in-scope users. It uses a bulk insert to push them into the IngestionTasks table. If it accidentally tries to insert someone twice, UQ_IngestionTask_Job_User safely blocks it.
+#### Phase 2: Claiming Work (Continuous Polling)
+ 1. **The Swarm:** The Worker loops in all pods see that IngestionTasks now has Pending work.
+ 2. **The Lock:** The pods execute their Stored Procedure (usp_ClaimIngestionTasks) using the UPDLOCK, READPAST SQL hints.
+ 3. **Isolation:** Pod A claims Alice (TaskId: 111). Pod B instantly skips Alice and claims Bob (TaskId: 222). There is zero overlap.
+#### Phase 3: The Data Pull & Staging Dump (Concurrent Execution)
+ 1. **The Pull:** Pod A and Pod B reach out to Exchange Online in parallel.
+ 2. **The Dump:** Pod A downloads 500 emails and blindly bulk-copies them into StagingMessages tagged with TaskId = 111. Pod B downloads 600 emails and dumps them into StagingMessages tagged with TaskId = 222.
+ 3. **Zero Friction:** Because StagingMessages has no unique constraints, the pods do not block each other here. They write as fast as the network allows.
+#### Phase 4: Deduplication & Finalization (The Database Engine)
+ 1. **The Command:** Pod A finishes its download and executes the deduplication Stored Procedure (EXEC usp_MergeAndDeduplicateMessages @TaskId = 111).
+ 2. **The Merge:** SQL Server uses the MERGE command with the HOLDLOCK hint to evaluate the staged messages against MainMessages.
+ 3. **The Clash:** If Pod A and Pod B both staged an email with the exact same ExchangeMessageId, the first pod to hit the MERGE statement locks that specific index, inserts the email into MainMessages, and releases the lock. The second pod evaluates the same ID a millisecond later, sees it already exists, and silently skips it to enforce the UQ_MainMessage_Job_ExchangeId rule.
+ 4. **Cleanup:** The Stored Procedure deletes the records for TaskId = 111 from StagingMessages to keep the database lean, and Pod A updates IngestionTasks to mark Alice as Completed.
+#### Phase 5: Fault Tolerance (The Janitor)
+ 1. **The Sweep:** Every 5 minutes, the Sweeper loop runs the Janitor Stored Procedure.
+ 2. **Recovery:** It looks for any IngestionTasks where the LastHeartbeatAt hasn't been updated in 5 minutes (meaning a pod crashed or OOM'd). It resets those tasks back to Pending so healthy pods can pick them up and retry the flow.
+
